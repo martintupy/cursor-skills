@@ -2,14 +2,19 @@
 
 ``context`` resolves an entity's reference closure in one environment and dumps
 every editable text field to its own file. ``diff`` compares the closure across
-two environments (dev vs prod by default) and reports drift per entity.
+two environments (dev vs prod by default) and reports drift per entity. ``refs``
+prints a reference list (``allowed_tools``, ``skills``, ``mcp_servers``) with
+the name of every ID, for README steps and review diffs.
 
-Auth and environments come from the datamap repo's ``datamap-api`` skill
-(``bruno/environments`` + ``bruno/.env``). The datamap clone is ``$DATAMAP_REPO``,
-else the current repo or a sibling ``datamap`` of it. Run with the datamap venv:
+Base URLs come from the datamap repo's ``datamap-api`` skill
+(``bruno/environments``). Tokens for dev and prod are read from 1Password with
+``op read``; ``bruno/.env`` is the fallback when ``op`` is missing or fails. The
+datamap clone is ``$DATAMAP_REPO``, else the current repo or a sibling
+``datamap`` of it. Run with the datamap venv:
 
     <datamap>/.venv/bin/python3 entities.py context <instance_id> -e dev
     <datamap>/.venv/bin/python3 entities.py diff <instance_id>
+    <datamap>/.venv/bin/python3 entities.py refs <instance_id> allowed_tools new.json
 """
 
 import difflib
@@ -17,6 +22,8 @@ import importlib.util
 import json
 import os
 import re
+import shutil
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
@@ -27,6 +34,10 @@ import typer
 
 CALL_PY_REL = Path(".cursor/skills/datamap-api/scripts/call.py")
 OUT_ROOT = Path("/tmp/jarvis-entities")
+OP_TOKEN_REFS = {
+    "dev": "op://Personal/Jarvis dev/API_TOKEN",
+    "prod": "op://Personal/Jarvis prod/API_TOKEN",
+}
 JARVIS_SYSTEM_USER = "ffffffff-ffff-4fff-8fff-ffffffffffff"
 BOOKKEEPING_KEYS = frozenset(
     {
@@ -180,8 +191,47 @@ class Env:
         return entity.label if entity else f"<missing {ref_id}>"
 
 
+def _op_token(env_name: str) -> str | None:
+    """Token for ``env_name`` from 1Password, or None when unavailable."""
+    ref = OP_TOKEN_REFS.get(env_name)
+    if ref is None or shutil.which("op") is None:
+        return None
+    result = subprocess.run(
+        ["op", "read", ref], capture_output=True, text=True, check=False
+    )
+    token = result.stdout.strip()
+    if result.returncode != 0 or not token:
+        typer.echo(
+            f"1Password: cannot read {ref}, falling back to bruno/.env "
+            f"({result.stderr.strip()})",
+            err=True,
+        )
+        return None
+    return token
+
+
+def _connect(env_name: str) -> tuple[str, httpx.Client]:
+    """Base URL from bruno, token from 1Password with bruno/.env as fallback."""
+    variables = datamap_call._resolve_variables(env_name)
+    token = _op_token(env_name) or datamap_call._resolve_token(variables)
+    client = httpx.Client(
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
+    )
+    return variables.get("baseUrl", ""), client
+
+
+def _match(entity: Entity, other: Env) -> Entity | None:
+    """Counterpart of ``entity`` in ``other``: same ID, else same name if shared."""
+    return other.by_id.get(entity.id) or (
+        other.by_name(entity.kind, entity.name) if entity.shared else None
+    )
+
+
 def _load_env(env_name: str) -> Env:
-    base_url, client = datamap_call._connect(env_name)
+    base_url, client = _connect(env_name)
     env = Env(env_name)
     with client:
         for schema_id in KINDS:
@@ -373,13 +423,8 @@ def diff(
     if unknown:
         raise SystemExit(f"not an agent/skill/tool/mcp instance on {source}: {unknown}")
 
-    def match(entity: Entity, other: Env) -> Entity | None:
-        return other.by_id.get(entity.id) or (
-            other.by_name(entity.kind, entity.name) if entity.shared else None
-        )
-
     src_entities, src_dangling = src.closure(instance_ids)
-    dst_roots = [m.id for i in instance_ids if (m := match(src.by_id[i], dst))]
+    dst_roots = [m.id for i in instance_ids if (m := _match(src.by_id[i], dst))]
     dst_entities, dst_dangling = dst.closure(dst_roots)
 
     out_dir = _scratch_dir(run, src, instance_ids, f"diff-{source}-{target}")
@@ -390,7 +435,7 @@ def diff(
     )
     matched_dst: set[str] = set()
     for a in src_entities:
-        b = match(a, dst)
+        b = _match(a, dst)
         if b is None:
             typer.echo(f"ONLY ON {source.upper()}  {_describe(a)}")
             continue
@@ -442,7 +487,7 @@ def diff(
             typer.echo(f"  {line}")
 
     for b in dst_entities:
-        if b.id not in matched_dst and match(b, src) is None:
+        if b.id not in matched_dst and _match(b, src) is None:
             typer.echo(f"ONLY ON {target.upper()}  {_describe(b)}")
         elif b.id not in matched_dst:
             typer.echo(
@@ -454,6 +499,124 @@ def diff(
         for label, ids in dangling.items():
             typer.echo(f"WARNING {env_name} {label} resolves to nothing: {ids}")
     typer.echo(f"\ndiff files: {out_dir}")
+
+
+@app.command()
+def refs(
+    instance_id: Annotated[str, typer.Argument(help="Agent/skill being edited")],
+    ref_field: Annotated[
+        str, typer.Argument(help="allowed_tools, skills or mcp_servers")
+    ],
+    new_file: Annotated[Path, typer.Argument(help="JSON list of the new IDs")],
+    env: Annotated[str, typer.Option("--env", "-e")] = "dev",
+    other: Annotated[
+        str | None,
+        typer.Option("--other", "-o", help="Flag IDs that differ on this env"),
+    ] = None,
+    diff_out: Annotated[
+        Path | None,
+        typer.Option("--diff-out", help="Write a name-annotated review diff"),
+    ] = None,
+    table_out: Annotated[
+        Path | None,
+        typer.Option(
+            "--table-out", help="Write an add/remove/keep table by name and ID"
+        ),
+    ] = None,
+) -> None:
+    """Name every ID of a new reference list, as README-ready bullets.
+
+    Marks IDs added or removed against the live value, attached entities whose
+    status is not ``production``, and IDs that differ on ``--other``.
+    """
+    loaded = _load_env(env)
+    entity = loaded.by_id.get(instance_id)
+    if entity is None:
+        raise SystemExit(
+            f"not an agent/skill/tool/mcp instance on {env}: {instance_id}"
+        )
+    if ref_field not in entity.kind.ref_fields:
+        raise SystemExit(f"{entity.label} has no reference field {ref_field!r}")
+    new_value = json.loads(new_file.read_text(encoding="utf-8"))
+    if not isinstance(new_value, list):
+        raise SystemExit(f"{new_file} is not a JSON list")
+    new_ids = [str(i) for i in new_value]
+    current_ids = entity.refs(ref_field)
+    other_env = _load_env(other) if other else None
+
+    def bullet(ref_id: str, change: str) -> str:
+        ref = loaded.by_id.get(ref_id)
+        if ref is None:
+            parts = [f"- `<missing on {env}>` `{ref_id}`"]
+        else:
+            parts = [f"- `{ref.name}` `{ref_id}`"]
+            status = ref.data.get("status")
+            if status and status != "production":
+                parts.append(f"status {status}")
+            if other_env is not None:
+                counterpart = _match(ref, other_env)
+                if counterpart is None:
+                    parts.append(f"missing on {other}")
+                elif counterpart.id != ref_id:
+                    parts.append(f"{other} id `{counterpart.id}`")
+        if change:
+            parts.append(f"**{change}**")
+        return " · ".join(parts)
+
+    typer.echo(f"{entity.label} ({entity.id}) {ref_field} on {env}:")
+    for ref_id in new_ids:
+        typer.echo(bullet(ref_id, "" if ref_id in current_ids else "added"))
+    for ref_id in current_ids:
+        if ref_id not in new_ids:
+            typer.echo(bullet(ref_id, "removed"))
+
+    if diff_out is not None:
+
+        def annotated(ids: list[str]) -> list[str]:
+            return [f"{i}  {loaded.ref_name(i)}" for i in ids]
+
+        lines = difflib.unified_diff(
+            annotated(current_ids),
+            annotated(new_ids),
+            fromfile="current",
+            tofile="new",
+            lineterm="",
+        )
+        diff_out.parent.mkdir(parents=True, exist_ok=True)
+        diff_out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        typer.echo(f"\nreview diff: {diff_out}")
+
+    if table_out is not None:
+
+        def row(action: str, ref_id: str) -> tuple[str, str, str, str, str]:
+            ref = loaded.by_id.get(ref_id)
+            name = ref.name if ref else f"<missing on {env}>"
+            display = str(ref.data.get("name") or "") if ref else ""
+            status = ref.data.get("status") if ref else None
+            note = f"status {status}" if status and status != "production" else ""
+            return action, name, display, ref_id, note
+
+        removed = [i for i in current_ids if i not in new_ids]
+        rows = [
+            ("", "NAME", "DISPLAY NAME", "ID", ""),
+            *(row("ADD", i) for i in new_ids if i not in current_ids),
+            *(row("REMOVE", i) for i in removed),
+            *(row("keep", i) for i in new_ids if i in current_ids),
+        ]
+        name_width = max(len(r[1]) for r in rows)
+        display_width = max(len(r[2]) for r in rows)
+        id_width = max(len(r[3]) for r in rows)
+        body = [
+            f"{a:<7} {n:<{name_width}}  {d:<{display_width}}  {i:<{id_width}}  {note}".rstrip()
+            for a, n, d, i, note in rows
+        ]
+        header = (
+            f"{entity.label} ({entity.id}) {ref_field} on {env}: "
+            f"{len(new_ids)} after the change (ADD + keep)"
+        )
+        table_out.parent.mkdir(parents=True, exist_ok=True)
+        table_out.write_text("\n".join([header, "", *body]) + "\n", encoding="utf-8")
+        typer.echo(f"table: {table_out}")
 
 
 if __name__ == "__main__":

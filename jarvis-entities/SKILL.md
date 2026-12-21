@@ -30,11 +30,17 @@ PY=<datamap>/.venv/bin/python3
 E=~/.cursor/skills/jarvis-entities/scripts/entities.py
 $PY $E context <instance_id>... -r <slug> [-e dev|prod]    # closure tree + files
 $PY $E diff <instance_id>... -r <slug> [-s dev] [-t prod]  # drift report + .diff files
+$PY $E refs <instance_id> <ref_field> <new.json> [-e dev] [-o prod] [--diff-out <path>]
+                                                           # names for a reference list
 ```
 
-Auth comes from datamap's `datamap-api` skill (`bruno/.env` with `DEV_API_TOKEN` and
-`PROD_API_TOKEN`). The script finds datamap the same way; set `DATAMAP_REPO` if it is cloned
-elsewhere. For anything else (e.g. finding an ID by name) use that skill directly.
+Tokens come from 1Password (`op read`): dev `op://Personal/Jarvis dev/API_TOKEN`, prod
+`op://Personal/Jarvis prod/API_TOKEN`. Base URLs, and the token fallback when `op` is missing or
+fails, come from datamap's `datamap-api` skill (`bruno/environments`, `bruno/.env`). The script
+finds datamap through that skill; set `DATAMAP_REPO` if it is cloned elsewhere. For ad-hoc calls
+outside the helper, use the same 1Password tokens as `Authorization: Bearer`, against
+`POST <baseUrl>/instance/list` with `instance_ids` and `owner_scope: {"type": "all"}`
+(`GET /instance/{id}` is not allowed).
 
 Pick one short kebab-case `<slug>` per request and pass it to every call. Everything for the
 request lives in `/tmp/jarvis-entities/<slug>/`; the script writes only to its `.scratch/`:
@@ -46,6 +52,10 @@ request lives in `/tmp/jarvis-entities/<slug>/`; the script writes only to its `
   (changed fields, reference differences by name, which side was edited last), `ONLY ON <ENV>`
   and `REACHABLE ONLY ON <ENV>`. URLs differing only by dev/prod host, and scalar lists differing
   only in order (e.g. `required`), are noted on the entity line, not reported as drift.
+- `refs` → stdout: one bullet per ID of a new reference list, with the entity name,
+  `added` / `removed` against the live value, a status other than `production`, and the ID on
+  `-o <env>` when it differs. `--table-out` writes the ADD / REMOVE / keep table used as the step
+  file; `--diff-out` writes the review diff with names next to the IDs.
 
 ## Workflow
 
@@ -128,11 +138,17 @@ review/<env>-<n>-....diff         # current value vs new value, per step
 
 - One file per field edit, `.txt` for strings and `.json` for structured fields. **Exact
   paste-ready value only**: no headers or commentary, the full new value, not a fragment.
+  Reference lists are the exception (see below).
 - Order steps by dependency: tools, then skills, then agents (a prompt must not name a tool
   before it is attached).
-- Reference lists: write the complete new list with that env's IDs (IDs can differ, see
-  `matched by name: prod id ...` in the diff). Name the added/removed entities in the step.
-- Review diffs: `diff -u --label current --label new <.scratch file> <new file>`.
+- Reference lists (`allowed_tools`, `skills`, `mcp_servers`) are picked by name in studio and
+  cross-checked by ID, so the step file is a table, not JSON. Write the complete new list with
+  that env's IDs (IDs can differ, see `matched by name: prod id ...` in the diff) to
+  `.scratch/<env>-<n>-<kind>-<name>-<field>.json`, then run
+  `refs <instance_id> <field> <that json> -e <env> -o <other env> --table-out <env>/<n>-<kind>-<name>-<field>.txt --diff-out review/<env>-<n>-....diff`.
+  The table lists every entity as `ADD` / `REMOVE` / `keep` with name, display name (`data.name`), ID and non-production
+  status. In the README, list only the ADD and REMOVE entries (name and ID) under the step.
+- Review diffs for text and other fields: `diff -u --label current --label new <.scratch file> <new file>`.
 
 `README.md` template (keep it this short; detail goes in "Why"):
 
@@ -146,7 +162,9 @@ review/<env>-<n>-....diff         # current value vs new value, per step
 1. **tool `<name>`** (`<instance_id>`) → field `description`
    paste `dev/1-tool-<name>-description.txt`
 2. **skill `<name>`** (`<instance_id>`) → field `allowed_tools`
-   paste `dev/2-skill-<name>-allowed_tools.json` (adds `<tool>`, `<tool>`)
+   select as in `dev/2-skill-<name>-allowed_tools.txt`
+   - add `<tool>` `<id>`
+   - remove `<tool>` `<id>`
 3. ...
 
 ## On prod later (after dev is verified)
@@ -184,4 +202,5 @@ Fill the "On prod later", "Why" and "Not changed" sections from the `diff` outpu
 ## Final report
 
 In chat: what the agent/skill/tool does today (short), the path to `README.md`, the dev steps
-as a short numbered list, and drift findings, with prod-ahead items first.
+as a short numbered list, and drift findings, with prod-ahead items first. Name every entity
+together with its ID, and flag attached tools whose status is not `production`.
